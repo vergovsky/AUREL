@@ -1,3 +1,4 @@
+
 import Foundation
 
 struct Track: Identifiable, Hashable {
@@ -8,9 +9,15 @@ struct Track: Identifiable, Hashable {
     var album: String
     var duration: TimeInterval
 
-    init(url: URL, title: String? = nil, artist: String = "Unknown Artist",
-         album: String = "Unknown Album", duration: TimeInterval = 0) {
-        self.id = UUID()
+    init(
+        id: UUID = UUID(),
+        url: URL,
+        title: String? = nil,
+        artist: String = "Unknown Artist",
+        album: String = "Unknown Album",
+        duration: TimeInterval = 0
+    ) {
+        self.id = id
         self.url = url
         self.title = title ?? url.deletingPathExtension().lastPathComponent
         self.artist = artist

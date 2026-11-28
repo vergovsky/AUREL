@@ -2,6 +2,7 @@
 import Foundation
 import AVFoundation
 import Combine
+import MediaPlayer
 
 @MainActor
 final class AudioPlayer: ObservableObject {
@@ -34,6 +35,9 @@ final class AudioPlayer: ObservableObject {
     private var routeChangeObserver: NSObjectProtocol?
 
     private var shouldResumeAfterInterruption = false
+    private var lastNowPlayingUpdate: TimeInterval = 0
+
+    private var remoteCommandTargets: [(command: MPRemoteCommand, target: Any)] = []
 
     private let frequencies: [Float] = [
         32, 64, 125, 250, 500,
@@ -65,6 +69,7 @@ final class AudioPlayer: ObservableObject {
         }
 
         observeAudioSessionEvents()
+        configureRemoteCommands()
 
         progressTimer = Timer.scheduledTimer(
             withTimeInterval: 0.1,
@@ -85,6 +90,10 @@ final class AudioPlayer: ObservableObject {
 
         if let routeChangeObserver {
             NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
+
+        for item in remoteCommandTargets {
+            item.command.removeTarget(item.target)
         }
     }
 
@@ -146,6 +155,7 @@ final class AudioPlayer: ObservableObject {
             }
 
             isPlaying = false
+            updateNowPlayingInfo(force: true)
 
         case .ended:
             let optionsNumber =
@@ -193,6 +203,7 @@ final class AudioPlayer: ObservableObject {
             }
 
             isPlaying = false
+            updateNowPlayingInfo(force: true)
 
         default:
             break
@@ -225,11 +236,133 @@ final class AudioPlayer: ObservableObject {
             playerNode.play()
             isPlaying = true
             lastError = nil
+            updateNowPlayingInfo(force: true)
 
         } catch {
             isPlaying = false
             lastError = "Не удалось восстановить воспроизведение: \(error.localizedDescription)"
+            updateNowPlayingInfo(force: true)
         }
+    }
+
+    // MARK: - Media Controls
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+
+        let playTarget = center.playCommand.addTarget { [weak self] _ in
+            guard let self else {
+                return .commandFailed
+            }
+
+            self.playback()
+            return .success
+        }
+
+        remoteCommandTargets.append((center.playCommand, playTarget))
+
+        let pauseTarget = center.pauseCommand.addTarget { [weak self] _ in
+            guard let self else {
+                return .commandFailed
+            }
+
+            self.pausePlayback()
+            return .success
+        }
+
+        remoteCommandTargets.append((center.pauseCommand, pauseTarget))
+
+        let toggleTarget = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            guard let self else {
+                return .commandFailed
+            }
+
+            self.togglePlayback()
+            return .success
+        }
+
+        remoteCommandTargets.append((center.togglePlayPauseCommand, toggleTarget))
+
+        let nextTarget = center.nextTrackCommand.addTarget { [weak self] _ in
+            guard let self else {
+                return .commandFailed
+            }
+
+            self.next()
+            return .success
+        }
+
+        remoteCommandTargets.append((center.nextTrackCommand, nextTarget))
+
+        let previousTarget = center.previousTrackCommand.addTarget { [weak self] _ in
+            guard let self else {
+                return .commandFailed
+            }
+
+            self.previous()
+            return .success
+        }
+
+        remoteCommandTargets.append((center.previousTrackCommand, previousTarget))
+
+        let positionTarget = center.changePlaybackPositionCommand.addTarget {
+            [weak self] event in
+
+            guard
+                let self,
+                let positionEvent = event as? MPChangePlaybackPositionCommandEvent
+            else {
+                return .commandFailed
+            }
+
+            self.seek(to: positionEvent.positionTime)
+            return .success
+        }
+
+        remoteCommandTargets.append(
+            (center.changePlaybackPositionCommand, positionTarget)
+        )
+
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = false
+        center.previousTrackCommand.isEnabled = false
+        center.changePlaybackPositionCommand.isEnabled = true
+    }
+
+    private func updateNowPlayingInfo(force: Bool = false) {
+        guard let track = currentTrack else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+
+        let now = Date.timeIntervalSinceReferenceDate
+
+        if !force && now - lastNowPlayingUpdate < 0.5 {
+            return
+        }
+
+        lastNowPlayingUpdate = now
+
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: track.title,
+            MPMediaItemPropertyArtist: track.artist,
+            MPMediaItemPropertyAlbumTitle: track.album,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = !queue.isEmpty
+        center.previousTrackCommand.isEnabled = !queue.isEmpty
     }
 
     // MARK: - Playback
@@ -240,15 +373,12 @@ final class AudioPlayer: ObservableObject {
         loadCurrent()
     }
 
-    func togglePlayback() {
-        if playerNode.isPlaying {
-            updateProgress()
-            playerNode.pause()
-            isPlaying = false
+    func playback() {
+        guard audioFile != nil else {
             return
         }
 
-        guard audioFile != nil else {
+        if playerNode.isPlaying {
             return
         }
 
@@ -273,10 +403,33 @@ final class AudioPlayer: ObservableObject {
             playerNode.play()
             isPlaying = true
             lastError = nil
+            updateNowPlayingInfo(force: true)
 
         } catch {
             isPlaying = false
             lastError = "Ошибка запуска воспроизведения: \(error.localizedDescription)"
+            updateNowPlayingInfo(force: true)
+        }
+    }
+
+    func pausePlayback() {
+        guard playerNode.isPlaying else {
+            isPlaying = false
+            updateNowPlayingInfo(force: true)
+            return
+        }
+
+        updateProgress()
+        playerNode.pause()
+        isPlaying = false
+        updateNowPlayingInfo(force: true)
+    }
+
+    func togglePlayback() {
+        if playerNode.isPlaying {
+            pausePlayback()
+        } else {
+            playback()
         }
     }
 
@@ -306,6 +459,7 @@ final class AudioPlayer: ObservableObject {
             scheduledStartFrame = file.length
             currentTime = duration
             isPlaying = false
+            updateNowPlayingInfo(force: true)
             return
         }
 
@@ -332,6 +486,8 @@ final class AudioPlayer: ObservableObject {
         } else {
             isPlaying = false
         }
+
+        updateNowPlayingInfo(force: true)
     }
 
     func next() {
@@ -423,6 +579,7 @@ final class AudioPlayer: ObservableObject {
             playerNode.play()
             isPlaying = true
             lastError = nil
+            updateNowPlayingInfo(force: true)
 
         } catch {
             audioFile = nil
@@ -435,6 +592,8 @@ final class AudioPlayer: ObservableObject {
             Не удалось открыть аудиофайл.
             Возможно, формат не поддерживается: \(error.localizedDescription)
             """
+
+            updateNowPlayingInfo(force: true)
         }
     }
 
@@ -453,6 +612,7 @@ final class AudioPlayer: ObservableObject {
 
         guard remainingFrames > 0 else {
             isPlaying = false
+            updateNowPlayingInfo(force: true)
             return
         }
 
@@ -493,6 +653,7 @@ final class AudioPlayer: ObservableObject {
             loadCurrent()
         } else {
             isPlaying = false
+            updateNowPlayingInfo(force: true)
         }
     }
 
@@ -533,5 +694,7 @@ final class AudioPlayer: ObservableObject {
             duration,
             max(0, segmentStartTime + elapsedTime)
         )
+
+        updateNowPlayingInfo()
     }
 }

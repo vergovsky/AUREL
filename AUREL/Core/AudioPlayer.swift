@@ -7,6 +7,8 @@ import MediaPlayer
 @MainActor
 final class AudioPlayer: ObservableObject {
 
+    // MARK: - Published state
+
     @Published private(set) var currentTrack: Track?
     @Published private(set) var isPlaying = false
     @Published private(set) var currentTime: TimeInterval = 0
@@ -19,17 +21,38 @@ final class AudioPlayer: ObservableObject {
     @Published private(set) var playbackHistory: [PlaybackHistoryEntry] = []
     @Published private(set) var smartShuffleEnabled = false
 
+    @Published private(set) var replayGainAnalysis: ReplayGainAnalysis?
+    @Published private(set) var isAnalyzingReplayGain = false
+
+    @Published var normalizationEnabled = false {
+        didSet { applyReplayGain() }
+    }
+
+    @Published var targetRMSDB: Double = -18 {
+        didSet { applyReplayGain() }
+    }
+
+    @Published var peakCeilingDB: Double = -1 {
+        didSet { applyReplayGain() }
+    }
+
     @Published var equalizerGains: [Float] = Array(repeating: 0, count: 10) {
         didSet { applyEqualizer() }
     }
 
+    // MARK: - Audio engine
+
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private let gainStage: AVAudioUnitEQ
     private let equalizer: AVAudioUnitEQ
+
     private let historyStore = PlaybackHistoryStore()
+    private let replayGainStore = ReplayGainStore()
 
     private var audioFile: AVAudioFile?
     private var scheduleGeneration = 0
+    private var analysisGeneration = 0
     private var scheduledStartFrame: AVAudioFramePosition = 0
     private var progressTimer: Timer?
 
@@ -45,8 +68,12 @@ final class AudioPlayer: ObservableObject {
         1000, 2000, 4000, 8000, 16000
     ]
 
+    // MARK: - Initialization
+
     init() {
+        gainStage = AVAudioUnitEQ(numberOfBands: 0)
         equalizer = AVAudioUnitEQ(numberOfBands: 10)
+
         playbackHistory = historyStore.entries
 
         for (index, band) in equalizer.bands.enumerated() {
@@ -57,9 +84,14 @@ final class AudioPlayer: ObservableObject {
             band.bypass = false
         }
 
+        gainStage.globalGain = 0
+
         engine.attach(playerNode)
+        engine.attach(gainStage)
         engine.attach(equalizer)
-        engine.connect(playerNode, to: equalizer, format: nil)
+
+        engine.connect(playerNode, to: gainStage, format: nil)
+        engine.connect(gainStage, to: equalizer, format: nil)
         engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
 
         do {
@@ -481,12 +513,14 @@ final class AudioPlayer: ObservableObject {
 
         audioFile = nil
         currentTrack = nil
+        replayGainAnalysis = nil
         currentTime = 0
         duration = 0
         scheduledStartFrame = 0
         isPlaying = false
         currentQueueIndex = nil
 
+        applyReplayGain()
         updateNowPlayingInfo(force: true)
     }
 
@@ -626,6 +660,89 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    // MARK: - ReplayGain / RMS normalization
+
+    func setNormalizationEnabled(_ enabled: Bool) {
+        normalizationEnabled = enabled
+    }
+
+    func setNormalizationTarget(_ targetDB: Double) {
+        targetRMSDB = max(-30, min(-10, targetDB))
+    }
+
+    func setPeakCeiling(_ ceilingDB: Double) {
+        peakCeilingDB = max(-6, min(0, ceilingDB))
+    }
+
+    private func applyReplayGain() {
+        guard normalizationEnabled,
+              let analysis = replayGainAnalysis else {
+            gainStage.globalGain = 0
+            return
+        }
+
+        let gainDB = analysis.gainDB(
+            targetRMSDB: targetRMSDB,
+            peakCeilingDB: peakCeilingDB,
+            maximumGainDB: 12
+        )
+
+        gainStage.globalGain = Float(gainDB)
+    }
+
+    func analyzeCurrentTrack() {
+        guard let track = currentTrack else {
+            lastError = "Сначала выберите трек для анализа."
+            return
+        }
+
+        guard !isAnalyzingReplayGain else { return }
+
+        analysisGeneration += 1
+        let generation = analysisGeneration
+        let url = track.url
+        let key = ReplayGainAnalyzer.fileKey(for: url)
+
+        isAnalyzingReplayGain = true
+        lastError = nil
+
+        Task { [weak self] in
+            do {
+                let analysis = try await ReplayGainAnalyzer.analyze(url: url)
+
+                guard let self else { return }
+
+                self.replayGainStore.save(analysis)
+
+                if generation == self.analysisGeneration {
+                    self.isAnalyzingReplayGain = false
+                }
+
+                if self.currentTrack.map({
+                    ReplayGainAnalyzer.fileKey(for: $0.url) == key
+                }) == true {
+                    self.replayGainAnalysis = analysis
+                    self.applyReplayGain()
+                }
+            } catch {
+                guard let self else { return }
+
+                if generation == self.analysisGeneration {
+                    self.isAnalyzingReplayGain = false
+                    self.lastError = "Не удалось проанализировать трек: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    func clearCurrentReplayGainAnalysis() {
+        guard let track = currentTrack else { return }
+
+        replayGainStore.removeAnalysis(for: track.url)
+        replayGainAnalysis = nil
+        applyReplayGain()
+    }
+
     // MARK: - Track loading
 
     private func loadCurrent(autoplay: Bool) {
@@ -663,6 +780,9 @@ final class AudioPlayer: ObservableObject {
             currentTime = 0
             scheduledStartFrame = 0
 
+            replayGainAnalysis = replayGainStore.analysis(for: track.url)
+            applyReplayGain()
+
             schedule(from: 0, generation: generation)
 
             if autoplay {
@@ -680,6 +800,8 @@ final class AudioPlayer: ObservableObject {
             isPlaying = false
             currentTime = 0
             duration = 0
+            replayGainAnalysis = nil
+            applyReplayGain()
 
             lastError = """
             Не удалось открыть аудиофайл.

@@ -17,15 +17,21 @@ final class AudioPlayer: ObservableObject {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let equalizer: AVAudioUnitEQ
+
     private var audioFile: AVAudioFile?
     private var queue: [Track] = []
     private var queueIndex = 0
     private var scheduleGeneration = 0
+    private var progressTimer: Timer?
 
-    private let frequencies: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    private let frequencies: [Float] = [
+        32, 64, 125, 250, 500,
+        1000, 2000, 4000, 8000, 16000
+    ]
 
     init() {
         equalizer = AVAudioUnitEQ(numberOfBands: 10)
+
         for (index, band) in equalizer.bands.enumerated() {
             band.filterType = .parametric
             band.frequency = frequencies[index]
@@ -33,18 +39,39 @@ final class AudioPlayer: ObservableObject {
             band.gain = 0
             band.bypass = false
         }
+
         engine.attach(playerNode)
         engine.attach(equalizer)
+
         engine.connect(playerNode, to: equalizer, format: nil)
         engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
+
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+            try AVAudioSession.sharedInstance().setCategory(
+                .playback,
+                mode: .default
+            )
             try AVAudioSession.sharedInstance().setActive(true)
             try engine.start()
         } catch {
             lastError = "Не удалось запустить аудиодвижок: \(error.localizedDescription)"
         }
+
+        progressTimer = Timer.scheduledTimer(
+            withTimeInterval: 0.25,
+            repeats: true
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.updateProgress()
+            }
+        }
     }
+
+    deinit {
+        progressTimer?.invalidate()
+    }
+
+    // MARK: - Playback
 
     func play(_ track: Track, from tracks: [Track]) {
         queue = tracks
@@ -57,37 +84,64 @@ final class AudioPlayer: ObservableObject {
             playerNode.pause()
             isPlaying = false
         } else {
+            guard audioFile != nil else { return }
+
             do {
-                if !engine.isRunning { try engine.start() }
+                if !engine.isRunning {
+                    try engine.start()
+                }
+
                 playerNode.play()
                 isPlaying = true
+                lastError = nil
             } catch {
-                lastError = "Ошибка запуска: \(error.localizedDescription)"
+                lastError = "Ошибка запуска воспроизведения: \(error.localizedDescription)"
             }
         }
     }
 
     func seek(to seconds: TimeInterval) {
         guard let file = audioFile else { return }
+
+        let wasPlaying = playerNode.isPlaying
         let safeSeconds = max(0, min(seconds, duration))
         let sampleRate = file.processingFormat.sampleRate
         let targetFrame = AVAudioFramePosition(safeSeconds * sampleRate)
+
         scheduleGeneration += 1
         playerNode.stop()
-        schedule(from: targetFrame, generation: scheduleGeneration)
+
         currentTime = safeSeconds
-        playerNode.play()
-        isPlaying = true
+
+        schedule(
+            from: targetFrame,
+            generation: scheduleGeneration
+        )
+
+        guard targetFrame < file.length else {
+            isPlaying = false
+            currentTime = duration
+            return
+        }
+
+        if wasPlaying {
+            playerNode.play()
+            isPlaying = true
+        } else {
+            isPlaying = false
+        }
     }
 
     func next() {
         guard !queue.isEmpty else { return }
+
         queueIndex = (queueIndex + 1) % queue.count
         loadCurrent()
     }
 
     func previous() {
         guard !queue.isEmpty else { return }
+
         if currentTime > 3 {
             seek(to: 0)
         } else {
@@ -96,58 +150,116 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
+    // MARK: - Equalizer
+
     func setEQGain(_ gain: Float, at index: Int) {
         guard equalizerGains.indices.contains(index) else { return }
         equalizerGains[index] = max(-12, min(12, gain))
     }
 
     private func applyEqualizer() {
-        for index in equalizer.bands.indices where equalizerGains.indices.contains(index) {
+        for index in equalizer.bands.indices
+        where equalizerGains.indices.contains(index) {
             equalizer.bands[index].gain = equalizerGains[index]
         }
     }
 
+    // MARK: - Track loading
+
     private func loadCurrent() {
         guard queue.indices.contains(queueIndex) else { return }
+
         let track = queue[queueIndex]
+
         do {
             let file = try AVAudioFile(forReading: track.url)
+
             audioFile = file
             duration = Double(file.length) / file.processingFormat.sampleRate
             currentTime = 0
+            currentTrack = track
+
             scheduleGeneration += 1
             playerNode.stop()
-            schedule(from: 0, generation: scheduleGeneration)
-            if !engine.isRunning { try engine.start() }
+
+            schedule(
+                from: 0,
+                generation: scheduleGeneration
+            )
+
+            if !engine.isRunning {
+                try engine.start()
+            }
+
             playerNode.play()
-            currentTrack = track
             isPlaying = true
             lastError = nil
+
         } catch {
+            audioFile = nil
             isPlaying = false
-            lastError = "Не удалось декодировать файл. Этот формат может не поддерживаться AVAudioFile: \(error.localizedDescription)"
+            currentTime = 0
+            duration = 0
+
+            lastError = """
+            Не удалось открыть аудиофайл.
+            Возможно, формат не поддерживается: \(error.localizedDescription)
+            """
         }
     }
 
-    private func schedule(from frame: AVAudioFramePosition, generation: Int) {
+    // MARK: - Audio scheduling
+
+    private func schedule(
+        from frame: AVAudioFramePosition,
+        generation: Int
+    ) {
         guard let file = audioFile else { return }
-        let remaining = AVAudioFrameCount(max(0, file.length - frame))
-        guard remaining > 0 else {
+
+        let remainingFrames = max(0, file.length - frame)
+
+        guard remainingFrames > 0 else {
             isPlaying = false
             return
         }
-        do {
-            try file.framePosition = frame
-        } catch {
-            lastError = "Не удалось изменить позицию файла: \(error.localizedDescription)"
-            return
-        }
-        playerNode.scheduleSegment(file, startingFrame: frame, frameCount: remaining, at: nil) { [weak self] in
-            Task { @MainActor in
-                guard let self, self.scheduleGeneration == generation else { return }
-                self.isPlaying = false
-                self.currentTime = self.duration
+
+        let frameCount = AVAudioFrameCount(
+            min(Int64(UInt32.max), remainingFrames)
+        )
+
+        playerNode.scheduleSegment(
+            file,
+            startingFrame: frame,
+            frameCount: frameCount,
+            at: nil
+        ) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.scheduleGeneration == generation else {
+                    return
+                }
+
+                self.handleTrackFinished()
             }
         }
+    }
+
+    private func handleTrackFinished() {
+        currentTime = duration
+
+        if queueIndex + 1 < queue.count {
+            queueIndex += 1
+            loadCurrent()
+        } else {
+            isPlaying = false
+        }
+    }
+
+    // MARK: - Progress
+
+    private func updateProgress() {
+        guard isPlaying, duration > 0 else { return }
+
+        currentTime = min(duration, currentTime + 0.25)
     }
 }

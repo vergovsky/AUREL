@@ -3,7 +3,7 @@ name: AUREL iOS Build
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ main, develop/v0.3 ]
 
 jobs:
   build:

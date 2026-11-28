@@ -16,6 +16,9 @@ final class AudioPlayer: ObservableObject {
     @Published private(set) var queueTracks: [Track] = []
     @Published private(set) var currentQueueIndex: Int?
 
+    @Published private(set) var playbackHistory: [PlaybackHistoryEntry] = []
+    @Published private(set) var smartShuffleEnabled = false
+
     @Published var equalizerGains: [Float] = Array(repeating: 0, count: 10) {
         didSet { applyEqualizer() }
     }
@@ -23,6 +26,7 @@ final class AudioPlayer: ObservableObject {
     private let engine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private let equalizer: AVAudioUnitEQ
+    private let historyStore = PlaybackHistoryStore()
 
     private var audioFile: AVAudioFile?
     private var scheduleGeneration = 0
@@ -43,6 +47,7 @@ final class AudioPlayer: ObservableObject {
 
     init() {
         equalizer = AVAudioUnitEQ(numberOfBands: 10)
+        playbackHistory = historyStore.entries
 
         for (index, band) in equalizer.bands.enumerated() {
             band.filterType = .parametric
@@ -310,6 +315,54 @@ final class AudioPlayer: ObservableObject {
         center.previousTrackCommand.isEnabled = canGoPrevious
     }
 
+    // MARK: - Playback history
+
+    private func recordPlayback(_ track: Track) {
+        historyStore.record(track)
+        playbackHistory = historyStore.entries
+    }
+
+    func clearPlaybackHistory() {
+        historyStore.clear()
+        playbackHistory = []
+    }
+
+    // MARK: - Smart Shuffle
+
+    func toggleSmartShuffle() {
+        smartShuffleEnabled.toggle()
+
+        if smartShuffleEnabled {
+            shuffleUpcomingTracks()
+        }
+
+        updateNowPlayingInfo(force: true)
+    }
+
+    private func shuffleUpcomingTracks() {
+        let startIndex = currentQueueIndex.map { $0 + 1 } ?? 0
+
+        guard startIndex < queueTracks.count else { return }
+
+        let upcoming = Array(queueTracks[startIndex...])
+        let recentIDs = Set(
+            playbackHistory.prefix(8).map { $0.trackID }
+        )
+
+        let lessRecentlyPlayed = upcoming
+            .filter { !recentIDs.contains($0.id) }
+            .shuffled()
+
+        let recentlyPlayed = upcoming
+            .filter { recentIDs.contains($0.id) }
+            .shuffled()
+
+        queueTracks.replaceSubrange(
+            startIndex..<queueTracks.count,
+            with: lessRecentlyPlayed + recentlyPlayed
+        )
+    }
+
     // MARK: - Queue
 
     var canGoNext: Bool {
@@ -335,7 +388,6 @@ final class AudioPlayer: ObservableObject {
         guard currentTrack?.id != track.id else { return }
 
         let currentID = currentTrack?.id
-
         queueTracks.removeAll { $0.id == track.id }
 
         let insertionIndex: Int
@@ -443,6 +495,11 @@ final class AudioPlayer: ObservableObject {
     func play(_ track: Track, from tracks: [Track]) {
         queueTracks = tracks
         currentQueueIndex = tracks.firstIndex(where: { $0.id == track.id }) ?? 0
+
+        if smartShuffleEnabled {
+            shuffleUpcomingTracks()
+        }
+
         loadCurrent(autoplay: true)
     }
 
@@ -613,6 +670,7 @@ final class AudioPlayer: ObservableObject {
                 if !engine.isRunning { try engine.start() }
                 playerNode.play()
                 isPlaying = true
+                recordPlayback(track)
             }
 
             lastError = nil

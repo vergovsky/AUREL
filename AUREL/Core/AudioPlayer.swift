@@ -30,6 +30,11 @@ final class AudioPlayer: ObservableObject {
     private var scheduledStartFrame: AVAudioFramePosition = 0
     private var progressTimer: Timer?
 
+    private var interruptionObserver: NSObjectProtocol?
+    private var routeChangeObserver: NSObjectProtocol?
+
+    private var shouldResumeAfterInterruption = false
+
     private let frequencies: [Float] = [
         32, 64, 125, 250, 500,
         1000, 2000, 4000, 8000, 16000
@@ -53,17 +58,13 @@ final class AudioPlayer: ObservableObject {
         engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
 
         do {
-            try AVAudioSession.sharedInstance().setCategory(
-                .playback,
-                mode: .default
-            )
-
-            try AVAudioSession.sharedInstance().setActive(true)
+            try configureAudioSession()
             try engine.start()
-
         } catch {
             lastError = "Не удалось запустить аудиодвижок: \(error.localizedDescription)"
         }
+
+        observeAudioSessionEvents()
 
         progressTimer = Timer.scheduledTimer(
             withTimeInterval: 0.1,
@@ -77,6 +78,158 @@ final class AudioPlayer: ObservableObject {
 
     deinit {
         progressTimer?.invalidate()
+
+        if let interruptionObserver {
+            NotificationCenter.default.removeObserver(interruptionObserver)
+        }
+
+        if let routeChangeObserver {
+            NotificationCenter.default.removeObserver(routeChangeObserver)
+        }
+    }
+
+    // MARK: - Audio session
+
+    private func configureAudioSession() throws {
+        let session = AVAudioSession.sharedInstance()
+
+        try session.setCategory(
+            .playback,
+            mode: .default
+        )
+
+        try session.setActive(true)
+    }
+
+    private func observeAudioSessionEvents() {
+        interruptionObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor [weak self] in
+                self?.handleAudioInterruption(notification)
+            }
+        }
+
+        routeChangeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] notification in
+            Task { @MainActor [weak self] in
+                self?.handleRouteChange(notification)
+            }
+        }
+    }
+
+    private func handleAudioInterruption(_ notification: Notification) {
+        guard
+            let userInfo = notification.userInfo,
+            let typeNumber = userInfo[AVAudioSessionInterruptionTypeKey] as? NSNumber
+        else {
+            return
+        }
+
+        let type = AVAudioSession.InterruptionType(
+            rawValue: typeNumber.uintValue
+        )
+
+        switch type {
+        case .began:
+            updateProgress()
+
+            shouldResumeAfterInterruption = isPlaying
+
+            if playerNode.isPlaying {
+                playerNode.pause()
+            }
+
+            isPlaying = false
+
+        case .ended:
+            let optionsNumber =
+                userInfo[AVAudioSessionInterruptionOptionKey] as? NSNumber
+
+            let options = AVAudioSession.InterruptionOptions(
+                rawValue: optionsNumber?.uintValue ?? 0
+            )
+
+            let shouldResume = options.contains(.shouldResume)
+                && shouldResumeAfterInterruption
+
+            shouldResumeAfterInterruption = false
+
+            if shouldResume {
+                resumeAfterSystemEvent()
+            }
+
+        @unknown default:
+            shouldResumeAfterInterruption = false
+        }
+    }
+
+    private func handleRouteChange(_ notification: Notification) {
+        guard
+            let userInfo = notification.userInfo,
+            let reasonNumber =
+                userInfo[AVAudioSessionRouteChangeReasonKey] as? NSNumber
+        else {
+            return
+        }
+
+        let reason = AVAudioSession.RouteChangeReason(
+            rawValue: reasonNumber.uintValue
+        )
+
+        switch reason {
+        case .oldDeviceUnavailable:
+            updateProgress()
+
+            shouldResumeAfterInterruption = false
+
+            if playerNode.isPlaying {
+                playerNode.pause()
+            }
+
+            isPlaying = false
+
+        default:
+            break
+        }
+    }
+
+    private func resumeAfterSystemEvent() {
+        guard audioFile != nil else {
+            return
+        }
+
+        do {
+            try configureAudioSession()
+
+            if !engine.isRunning {
+                try engine.start()
+            }
+
+            if duration > 0 && currentTime >= duration {
+                scheduleGeneration += 1
+                playerNode.stop()
+                currentTime = 0
+
+                schedule(
+                    from: 0,
+                    generation: scheduleGeneration
+                )
+            }
+
+            playerNode.play()
+            isPlaying = true
+            lastError = nil
+
+        } catch {
+            isPlaying = false
+            lastError = "Не удалось восстановить воспроизведение: \(error.localizedDescription)"
+        }
     }
 
     // MARK: - Playback
@@ -100,6 +253,8 @@ final class AudioPlayer: ObservableObject {
         }
 
         do {
+            try configureAudioSession()
+
             if !engine.isRunning {
                 try engine.start()
             }
@@ -161,6 +316,8 @@ final class AudioPlayer: ObservableObject {
 
         if wasPlaying {
             do {
+                try configureAudioSession()
+
                 if !engine.isRunning {
                     try engine.start()
                 }
@@ -170,7 +327,7 @@ final class AudioPlayer: ObservableObject {
 
             } catch {
                 isPlaying = false
-                lastError = "Ошибка запуска аудиодвижка: \(error.localizedDescription)"
+                lastError = "Ошибка перемотки: \(error.localizedDescription)"
             }
         } else {
             isPlaying = false
@@ -256,6 +413,8 @@ final class AudioPlayer: ObservableObject {
                 from: 0,
                 generation: generation
             )
+
+            try configureAudioSession()
 
             if !engine.isRunning {
                 try engine.start()

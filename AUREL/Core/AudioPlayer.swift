@@ -1,4 +1,3 @@
-
 import Foundation
 import AVFoundation
 import Combine
@@ -40,20 +39,58 @@ final class AudioPlayer: ObservableObject {
         didSet { applyEqualizer() }
     }
 
+    // MARK: - Transition settings
+
+    @Published var gaplessEnabled = true {
+        didSet { resetStandbyDeck() }
+    }
+
+    @Published var crossfadeEnabled = false {
+        didSet {
+            if crossfadeEnabled {
+                gaplessEnabled = false
+            }
+            resetStandbyDeck()
+        }
+    }
+
+    @Published var crossfadeDuration: Double = 4 {
+        didSet {
+            crossfadeDuration = min(12, max(1, crossfadeDuration))
+            resetStandbyDeck()
+        }
+    }
+
     // MARK: - Audio engine
 
     private let engine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private let transitionMixer = AVAudioMixerNode()
     private let gainStage: AVAudioUnitEQ
     private let equalizer: AVAudioUnitEQ
+
+    private var deckA: PlaybackDeck!
+    private var deckB: PlaybackDeck!
+    private var activeIsA = true
+
+    private var activeDeck: PlaybackDeck {
+        activeIsA ? deckA : deckB
+    }
+
+    private var standbyDeck: PlaybackDeck {
+        activeIsA ? deckB : deckA
+    }
+
+    private let transitionController = PlaybackTransitionController()
+
+    private var standbyPrepared = false
+    private var standbyScheduledForGapless = false
+    private var crossfadeStarted = false
+    private var standbyTrackID: UUID?
 
     private let historyStore = PlaybackHistoryStore()
     private let replayGainStore = ReplayGainStore()
 
-    private var audioFile: AVAudioFile?
-    private var scheduleGeneration = 0
     private var analysisGeneration = 0
-    private var scheduledStartFrame: AVAudioFramePosition = 0
     private var progressTimer: Timer?
 
     private var interruptionObserver: NSObjectProtocol?
@@ -79,20 +116,47 @@ final class AudioPlayer: ObservableObject {
         for (index, band) in equalizer.bands.enumerated() {
             band.filterType = .parametric
             band.frequency = frequencies[index]
-            band.bandwidth = 1.0
+            band.bandwidth = 1
             band.gain = 0
             band.bypass = false
         }
 
         gainStage.globalGain = 0
 
-        engine.attach(playerNode)
+        engine.attach(transitionMixer)
         engine.attach(gainStage)
         engine.attach(equalizer)
 
-        engine.connect(playerNode, to: gainStage, format: nil)
-        engine.connect(gainStage, to: equalizer, format: nil)
-        engine.connect(equalizer, to: engine.mainMixerNode, format: nil)
+        engine.connect(
+            transitionMixer,
+            to: gainStage,
+            format: nil
+        )
+
+        engine.connect(
+            gainStage,
+            to: equalizer,
+            format: nil
+        )
+
+        engine.connect(
+            equalizer,
+            to: engine.mainMixerNode,
+            format: nil
+        )
+
+        deckA = PlaybackDeck(
+            engine: engine,
+            transitionMixer: transitionMixer
+        )
+
+        deckB = PlaybackDeck(
+            engine: engine,
+            transitionMixer: transitionMixer
+        )
+
+        deckA.setVolume(1)
+        deckB.setVolume(0)
 
         do {
             try configureAudioSession()
@@ -138,6 +202,16 @@ final class AudioPlayer: ObservableObject {
         try session.setActive(true)
     }
 
+    private func ensureEngineRunning() throws {
+        try configureAudioSession()
+
+        if !engine.isRunning {
+            try engine.start()
+        }
+    }
+
+    // MARK: - Audio session events
+
     private func observeAudioSessionEvents() {
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification,
@@ -172,11 +246,7 @@ final class AudioPlayer: ObservableObject {
         case .began:
             updateProgress()
             shouldResumeAfterInterruption = isPlaying
-
-            if playerNode.isPlaying {
-                playerNode.pause()
-            }
-
+            pauseDecksForSystemEvent()
             isPlaying = false
             updateNowPlayingInfo(force: true)
 
@@ -213,34 +283,38 @@ final class AudioPlayer: ObservableObject {
         if reason == .oldDeviceUnavailable {
             updateProgress()
             shouldResumeAfterInterruption = false
-
-            if playerNode.isPlaying {
-                playerNode.pause()
-            }
-
+            pauseDecksForSystemEvent()
             isPlaying = false
             updateNowPlayingInfo(force: true)
         }
     }
 
+    private func pauseDecksForSystemEvent() {
+        transitionController.cancel()
+        activeDeck.pause()
+        standbyDeck.stop()
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+        activeDeck.setVolume(1)
+        standbyDeck.setVolume(0)
+    }
+
     private func resumeAfterSystemEvent() {
-        guard audioFile != nil else { return }
+        guard activeDeck.audioFile != nil else { return }
 
         do {
-            try configureAudioSession()
-
-            if !engine.isRunning {
-                try engine.start()
-            }
+            try ensureEngineRunning()
 
             if duration > 0 && currentTime >= duration {
-                scheduleGeneration += 1
-                playerNode.stop()
+                activeDeck.stop()
+                activeDeck.load(url: currentTrack!.url)
+                scheduleActiveDeck(from: 0)
                 currentTime = 0
-                schedule(from: 0, generation: scheduleGeneration)
             }
 
-            playerNode.play()
+            activeDeck.play()
             isPlaying = true
             lastError = nil
             updateNowPlayingInfo(force: true)
@@ -251,7 +325,7 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    // MARK: - Media Controls
+    // MARK: - Media controls
 
     private func configureRemoteCommands() {
         let center = MPRemoteCommandCenter.shared()
@@ -301,6 +375,7 @@ final class AudioPlayer: ObservableObject {
             self.seek(to: position.positionTime)
             return .success
         }
+
         remoteCommandTargets.append(
             (center.changePlaybackPositionCommand, positionTarget)
         )
@@ -368,18 +443,16 @@ final class AudioPlayer: ObservableObject {
             shuffleUpcomingTracks()
         }
 
+        resetStandbyDeck()
         updateNowPlayingInfo(force: true)
     }
 
     private func shuffleUpcomingTracks() {
         let startIndex = currentQueueIndex.map { $0 + 1 } ?? 0
-
         guard startIndex < queueTracks.count else { return }
 
         let upcoming = Array(queueTracks[startIndex...])
-        let recentIDs = Set(
-            playbackHistory.prefix(8).map { $0.trackID }
-        )
+        let recentIDs = Set(playbackHistory.prefix(8).map { $0.trackID })
 
         let lessRecentlyPlayed = upcoming
             .filter { !recentIDs.contains($0.id) }
@@ -434,6 +507,7 @@ final class AudioPlayer: ObservableObject {
         }
 
         queueTracks.insert(track, at: insertionIndex)
+        resetStandbyDeck()
         updateNowPlayingInfo(force: true)
     }
 
@@ -461,6 +535,8 @@ final class AudioPlayer: ObservableObject {
                 self.currentQueueIndex = nextIndex
                 loadCurrent(autoplay: true)
             }
+        } else {
+            resetStandbyDeck()
         }
 
         updateNowPlayingInfo(force: true)
@@ -490,6 +566,7 @@ final class AudioPlayer: ObservableObject {
             currentQueueIndex = newIndex
         }
 
+        resetStandbyDeck()
         updateNowPlayingInfo(force: true)
     }
 
@@ -508,15 +585,26 @@ final class AudioPlayer: ObservableObject {
     }
 
     private func stopPlayback() {
-        scheduleGeneration += 1
-        playerNode.stop()
+        transitionController.cancel()
 
-        audioFile = nil
+        deckA.stop()
+        deckB.stop()
+
+        deckA.setVolume(0)
+        deckB.setVolume(0)
+
+        activeIsA = true
+        deckA.setVolume(1)
+
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+
         currentTrack = nil
         replayGainAnalysis = nil
         currentTime = 0
         duration = 0
-        scheduledStartFrame = 0
         isPlaying = false
         currentQueueIndex = nil
 
@@ -538,23 +626,20 @@ final class AudioPlayer: ObservableObject {
     }
 
     func playback() {
-        guard audioFile != nil, !playerNode.isPlaying else { return }
+        guard activeDeck.audioFile != nil else { return }
+        guard !activeDeck.isPlaying else { return }
 
         do {
-            try configureAudioSession()
-
-            if !engine.isRunning {
-                try engine.start()
-            }
+            try ensureEngineRunning()
 
             if duration > 0 && currentTime >= duration {
-                scheduleGeneration += 1
-                playerNode.stop()
+                activeDeck.stop()
+                activeDeck.load(url: currentTrack!.url)
+                scheduleActiveDeck(from: 0)
                 currentTime = 0
-                schedule(from: 0, generation: scheduleGeneration)
             }
 
-            playerNode.play()
+            activeDeck.play()
             isPlaying = true
             lastError = nil
             updateNowPlayingInfo(force: true)
@@ -566,20 +651,19 @@ final class AudioPlayer: ObservableObject {
     }
 
     func pausePlayback() {
-        guard playerNode.isPlaying else {
-            isPlaying = false
+        guard isPlaying else {
             updateNowPlayingInfo(force: true)
             return
         }
 
         updateProgress()
-        playerNode.pause()
+        pauseDecksForSystemEvent()
         isPlaying = false
         updateNowPlayingInfo(force: true)
     }
 
     func togglePlayback() {
-        if playerNode.isPlaying {
+        if isPlaying {
             pausePlayback()
         } else {
             playback()
@@ -587,9 +671,9 @@ final class AudioPlayer: ObservableObject {
     }
 
     func seek(to seconds: TimeInterval) {
-        guard let file = audioFile else { return }
+        guard let file = activeDeck.audioFile else { return }
 
-        let wasPlaying = playerNode.isPlaying
+        let wasPlaying = isPlaying
         let safeSeconds = max(0, min(seconds, duration))
         let sampleRate = file.processingFormat.sampleRate
 
@@ -597,25 +681,31 @@ final class AudioPlayer: ObservableObject {
 
         let targetFrame = AVAudioFramePosition(safeSeconds * sampleRate)
 
-        scheduleGeneration += 1
-        playerNode.stop()
+        transitionController.cancel()
+        standbyDeck.stop()
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+
+        activeDeck.stop()
+        activeDeck.load(url: currentTrack!.url)
+
         currentTime = safeSeconds
 
         guard targetFrame < file.length else {
-            scheduledStartFrame = file.length
             currentTime = duration
             isPlaying = false
             updateNowPlayingInfo(force: true)
             return
         }
 
-        schedule(from: targetFrame, generation: scheduleGeneration)
+        scheduleActiveDeck(from: targetFrame)
 
         if wasPlaying {
             do {
-                try configureAudioSession()
-                if !engine.isRunning { try engine.start() }
-                playerNode.play()
+                try ensureEngineRunning()
+                activeDeck.play()
                 isPlaying = true
             } catch {
                 isPlaying = false
@@ -752,16 +842,36 @@ final class AudioPlayer: ObservableObject {
             return
         }
 
-        scheduleGeneration += 1
-        let generation = scheduleGeneration
+        transitionController.cancel()
+        deckA.stop()
+        deckB.stop()
 
-        playerNode.stop()
+        activeIsA = true
+        deckA.setVolume(1)
+        deckB.setVolume(0)
+
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+
         isPlaying = false
 
         let track = queueTracks[index]
 
         do {
-            let file = try AVAudioFile(forReading: track.url)
+            try activeDeck.load(url: track.url)
+
+            guard let file = activeDeck.audioFile else {
+                throw NSError(
+                    domain: "AUREL.AudioPlayer",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Не удалось прочитать аудиофайл."
+                    ]
+                )
+            }
+
             let sampleRate = file.processingFormat.sampleRate
 
             guard sampleRate > 0 else {
@@ -774,21 +884,18 @@ final class AudioPlayer: ObservableObject {
                 )
             }
 
-            audioFile = file
             currentTrack = track
             duration = Double(file.length) / sampleRate
             currentTime = 0
-            scheduledStartFrame = 0
 
             replayGainAnalysis = replayGainStore.analysis(for: track.url)
             applyReplayGain()
 
-            schedule(from: 0, generation: generation)
+            scheduleActiveDeck(from: 0)
 
             if autoplay {
-                try configureAudioSession()
-                if !engine.isRunning { try engine.start() }
-                playerNode.play()
+                try ensureEngineRunning()
+                activeDeck.play()
                 isPlaying = true
                 recordPlayback(track)
             }
@@ -796,7 +903,8 @@ final class AudioPlayer: ObservableObject {
             lastError = nil
             updateNowPlayingInfo(force: true)
         } catch {
-            audioFile = nil
+            activeDeck.stop()
+            currentTrack = nil
             isPlaying = false
             currentTime = 0
             duration = 0
@@ -812,49 +920,192 @@ final class AudioPlayer: ObservableObject {
         }
     }
 
-    // MARK: - Audio scheduling
-
-    private func schedule(
-        from frame: AVAudioFramePosition,
-        generation: Int
-    ) {
-        guard let file = audioFile else { return }
-
-        let safeFrame = max(0, min(frame, file.length))
-        let remainingFrames = file.length - safeFrame
-
-        guard remainingFrames > 0 else {
-            isPlaying = false
-            updateNowPlayingInfo(force: true)
-            return
-        }
-
-        scheduledStartFrame = safeFrame
-
-        let frameCount = AVAudioFrameCount(
-            min(Int64(UInt32.max), remainingFrames)
-        )
-
-        playerNode.scheduleSegment(
-            file,
-            startingFrame: safeFrame,
-            frameCount: frameCount,
-            at: nil,
-            completionCallbackType: .dataPlayedBack
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.scheduleGeneration == generation else { return }
-
-                self.handleTrackFinished()
+    private func scheduleActiveDeck(from frame: AVAudioFramePosition) {
+        activeDeck.schedule(from: frame) { [weak self, weak deck = activeDeck] in
+            guard let self,
+                  let deck,
+                  deck === self.activeDeck else {
+                return
             }
+
+            self.handleTrackFinished()
         }
     }
 
+    // MARK: - Standby deck preparation
+
+    private func resetStandbyDeck() {
+        guard deckA != nil, deckB != nil else { return }
+
+        transitionController.cancel()
+        standbyDeck.stop()
+        standbyDeck.setVolume(0)
+
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+
+        activeDeck.setVolume(1)
+    }
+
+    private func prepareStandbyDeck() {
+        guard canGoNext,
+              let index = currentQueueIndex,
+              queueTracks.indices.contains(index + 1) else {
+            return
+        }
+
+        let nextTrack = queueTracks[index + 1]
+
+        if standbyPrepared && standbyTrackID == nextTrack.id {
+            return
+        }
+
+        standbyDeck.stop()
+        standbyDeck.setVolume(0)
+
+        do {
+            try standbyDeck.load(url: nextTrack.url)
+            standbyPrepared = true
+            standbyScheduledForGapless = false
+            crossfadeStarted = false
+            standbyTrackID = nextTrack.id
+        } catch {
+            standbyPrepared = false
+            standbyTrackID = nil
+            lastError = "Не удалось подготовить следующий трек: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Gapless scheduling
+
+    private func scheduleGaplessTransition(remaining: TimeInterval) {
+        guard gaplessEnabled,
+              !crossfadeEnabled,
+              standbyPrepared,
+              !standbyScheduledForGapless,
+              remaining > 0 else {
+            return
+        }
+
+        guard
+            let renderTime = activeDeck.player.lastRenderTime,
+            renderTime.isHostTimeValid
+        else {
+            return
+        }
+
+        let hostDelay = AVAudioTime.hostTime(forSeconds: remaining)
+        let targetHostTime = renderTime.hostTime + hostDelay
+        let startTime = AVAudioTime(hostTime: targetHostTime)
+
+        standbyDeck.schedule(from: 0, at: startTime) { [weak self, weak deck = standbyDeck] in
+            guard let self,
+                  let deck,
+                  deck === self.activeDeck else {
+                return
+            }
+
+            self.handleTrackFinished()
+        }
+
+        standbyDeck.play()
+        standbyScheduledForGapless = true
+    }
+
+    // MARK: - Crossfade
+
+    private func beginCrossfadeIfNeeded(remaining: TimeInterval) {
+        guard crossfadeEnabled,
+              standbyPrepared,
+              !crossfadeStarted,
+              remaining <= crossfadeDuration,
+              remaining > 0,
+              standbyDeck.duration > crossfadeDuration + 0.5 else {
+            return
+        }
+
+        do {
+            try ensureEngineRunning()
+
+            standbyDeck.schedule(from: 0) { [weak self, weak deck = standbyDeck] in
+                guard let self,
+                      let deck,
+                      deck === self.activeDeck else {
+                    return
+                }
+
+                self.handleTrackFinished()
+            }
+
+            standbyDeck.setVolume(0)
+            standbyDeck.play()
+
+            crossfadeStarted = true
+
+            transitionController.beginCrossfade(
+                from: activeDeck.mixer,
+                to: standbyDeck.mixer,
+                duration: min(crossfadeDuration, remaining)
+            ) { [weak self] in
+                self?.promoteStandbyDeck()
+            }
+        } catch {
+            lastError = "Не удалось начать Crossfade: \(error.localizedDescription)"
+        }
+    }
+
+    private func promoteStandbyDeck() {
+        guard standbyPrepared,
+              let index = currentQueueIndex,
+              queueTracks.indices.contains(index + 1) else {
+            return
+        }
+
+        let outgoingDeck = activeDeck
+
+        activeIsA.toggle()
+
+        outgoingDeck.stop()
+        outgoingDeck.setVolume(0)
+        activeDeck.setVolume(1)
+
+        currentQueueIndex = index + 1
+        currentTrack = queueTracks[index + 1]
+
+        duration = activeDeck.duration
+        currentTime = 0
+
+        standbyPrepared = false
+        standbyScheduledForGapless = false
+        crossfadeStarted = false
+        standbyTrackID = nil
+
+        replayGainAnalysis = replayGainStore.analysis(for: currentTrack!.url)
+        applyReplayGain()
+
+        recordPlayback(currentTrack!)
+        isPlaying = activeDeck.isPlaying
+
+        updateNowPlayingInfo(force: true)
+    }
+
+    // MARK: - Track completion
+
     private func handleTrackFinished() {
-        guard audioFile != nil else { return }
+        guard activeDeck.audioFile != nil else { return }
 
         currentTime = duration
+
+        if standbyPrepared && (standbyScheduledForGapless || crossfadeStarted) {
+            if transitionController.isTransitioning {
+                return
+            }
+
+            promoteStandbyDeck()
+            return
+        }
 
         if canGoNext {
             next()
@@ -868,27 +1119,26 @@ final class AudioPlayer: ObservableObject {
 
     private func updateProgress() {
         guard isPlaying,
-              let file = audioFile,
-              duration > 0 else { return }
+              activeDeck.audioFile != nil,
+              duration > 0 else {
+            return
+        }
 
-        guard
-            let renderTime = playerNode.lastRenderTime,
-            let playerTime = playerNode.playerTime(forNodeTime: renderTime),
-            playerTime.isSampleTimeValid
-        else { return }
+        if let deckTime = activeDeck.currentTime() {
+            currentTime = min(duration, max(0, deckTime))
+        }
 
-        let fileSampleRate = file.processingFormat.sampleRate
-        let playerSampleRate = playerTime.sampleRate
+        let remaining = max(0, duration - currentTime)
 
-        guard fileSampleRate > 0, playerSampleRate > 0 else { return }
+        if canGoNext {
+            prepareStandbyDeck()
 
-        let segmentStartTime = Double(scheduledStartFrame) / fileSampleRate
-        let elapsedTime = Double(max(0, playerTime.sampleTime)) / playerSampleRate
-
-        currentTime = min(
-            duration,
-            max(0, segmentStartTime + elapsedTime)
-        )
+            if crossfadeEnabled {
+                beginCrossfadeIfNeeded(remaining: remaining)
+            } else if gaplessEnabled {
+                scheduleGaplessTransition(remaining: remaining)
+            }
+        }
 
         updateNowPlayingInfo()
     }

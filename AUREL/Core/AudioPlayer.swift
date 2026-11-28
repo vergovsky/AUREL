@@ -104,7 +104,6 @@ final class AudioPlayer: ObservableObject {
                 try engine.start()
             }
 
-            // Повторное нажатие после завершения запускает трек сначала.
             if duration > 0 && currentTime >= duration {
                 scheduleGeneration += 1
                 playerNode.stop()
@@ -161,18 +160,18 @@ final class AudioPlayer: ObservableObject {
         )
 
         if wasPlaying {
-            if !engine.isRunning {
-                do {
+            do {
+                if !engine.isRunning {
                     try engine.start()
-                } catch {
-                    isPlaying = false
-                    lastError = "Ошибка запуска аудиодвижка: \(error.localizedDescription)"
-                    return
                 }
-            }
 
-            playerNode.play()
-            isPlaying = true
+                playerNode.play()
+                isPlaying = true
+
+            } catch {
+                isPlaying = false
+                lastError = "Ошибка запуска аудиодвижка: \(error.localizedDescription)"
+            }
         } else {
             isPlaying = false
         }
@@ -224,11 +223,16 @@ final class AudioPlayer: ObservableObject {
             return
         }
 
+        scheduleGeneration += 1
+        let generation = scheduleGeneration
+
+        playerNode.stop()
+        isPlaying = false
+
         let track = queue[queueIndex]
 
         do {
             let file = try AVAudioFile(forReading: track.url)
-
             let sampleRate = file.processingFormat.sampleRate
 
             guard sampleRate > 0 else {
@@ -236,13 +240,11 @@ final class AudioPlayer: ObservableObject {
                     domain: "AUREL.AudioPlayer",
                     code: 1,
                     userInfo: [
-                        NSLocalizedDescriptionKey: "Некорректная частота дискретизации."
+                        NSLocalizedDescriptionKey:
+                            "Некорректная частота дискретизации."
                     ]
                 )
             }
-
-            scheduleGeneration += 1
-            playerNode.stop()
 
             audioFile = file
             duration = Double(file.length) / sampleRate
@@ -252,7 +254,7 @@ final class AudioPlayer: ObservableObject {
 
             schedule(
                 from: 0,
-                generation: scheduleGeneration
+                generation: generation
             )
 
             if !engine.isRunning {
@@ -268,6 +270,8 @@ final class AudioPlayer: ObservableObject {
             isPlaying = false
             currentTime = 0
             duration = 0
+            scheduledStartFrame = 0
+
             lastError = """
             Не удалось открыть аудиофайл.
             Возможно, формат не поддерживается: \(error.localizedDescription)
@@ -285,14 +289,15 @@ final class AudioPlayer: ObservableObject {
             return
         }
 
-        let remainingFrames = max(0, file.length - frame)
+        let safeFrame = max(0, min(frame, file.length))
+        let remainingFrames = file.length - safeFrame
 
         guard remainingFrames > 0 else {
             isPlaying = false
             return
         }
 
-        scheduledStartFrame = frame
+        scheduledStartFrame = safeFrame
 
         let frameCount = AVAudioFrameCount(
             min(Int64(UInt32.max), remainingFrames)
@@ -300,10 +305,12 @@ final class AudioPlayer: ObservableObject {
 
         playerNode.scheduleSegment(
             file,
-            startingFrame: frame,
+            startingFrame: safeFrame,
             frameCount: frameCount,
-            at: nil
-        ) { [weak self] in
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+
             Task { @MainActor [weak self] in
                 guard let self,
                       self.scheduleGeneration == generation else {

@@ -90,6 +90,10 @@ struct AudioLabView: View {
                     in: RoundedRectangle(cornerRadius: 20)
                 )
 
+                // MARK: - Playback Transitions
+
+                transitionPanel
+
                 // MARK: - Normalization
 
                 normalizationPanel
@@ -108,6 +112,97 @@ struct AudioLabView: View {
             .frame(maxWidth: .infinity)
             .padding(22)
         }
+    }
+
+    // MARK: - Playback Transitions
+
+    private var transitionPanel: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("PLAYBACK TRANSITIONS")
+                    .font(.system(size: 10, weight: .bold))
+                    .tracking(1.5)
+
+                Text("Переходы между треками")
+                    .font(.system(size: 20, weight: .bold, design: .rounded))
+            }
+
+            Divider()
+                .overlay(.white.opacity(0.08))
+
+            Toggle(
+                isOn: Binding(
+                    get: { player.gaplessEnabled },
+                    set: { enabled in
+                        if enabled {
+                            player.crossfadeEnabled = false
+                        }
+                        player.gaplessEnabled = enabled
+                    }
+                )
+            ) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Gapless Playback")
+                        .font(.system(size: 13, weight: .semibold))
+
+                    Text("Переключение без паузы между треками")
+                        .font(.system(size: 10))
+                        .foregroundStyle(AurelTheme.muted)
+                }
+            }
+            .tint(AurelTheme.accent)
+
+            Toggle(isOn: $player.crossfadeEnabled) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Crossfade")
+                        .font(.system(size: 13, weight: .semibold))
+
+                    Text("Плавное наложение текущего и следующего трека")
+                        .font(.system(size: 10))
+                        .foregroundStyle(AurelTheme.muted)
+                }
+            }
+            .tint(AurelTheme.accent)
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Длительность перехода")
+
+                    Spacer()
+
+                    Text(String(format: "%.1f сек", player.crossfadeDuration))
+                        .font(.system(size: 12, weight: .bold, design: .monospaced))
+                        .foregroundStyle(AurelTheme.accent)
+                }
+
+                Slider(
+                    value: $player.crossfadeDuration,
+                    in: 1 ... 12,
+                    step: 0.5
+                )
+                .tint(AurelTheme.accent)
+                .disabled(!player.crossfadeEnabled)
+                .opacity(player.crossfadeEnabled ? 1 : 0.4)
+
+                HStack {
+                    Text("1 сек")
+                    Spacer()
+                    Text("12 сек")
+                }
+                .font(.system(size: 9))
+                .foregroundStyle(AurelTheme.muted)
+            }
+
+            Text("Gapless и Crossfade работают в разных режимах. При включении Crossfade Gapless отключается автоматически.")
+                .font(.system(size: 10))
+                .foregroundStyle(AurelTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .background(
+            .white.opacity(0.045),
+            in: RoundedRectangle(cornerRadius: 20)
+        )
     }
 
     // MARK: - Normalization Panel
